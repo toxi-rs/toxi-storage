@@ -51,7 +51,7 @@ use tokio::sync::RwLock;
 use once_cell::sync::Lazy;
 
 /// Global storage manager instance
-pub static STORAGE: Lazy<StorageManager> = Lazy::new(|| StorageManager::new());
+pub static STORAGE: Lazy<StorageManager> = Lazy::new(StorageManager::new);
 
 /// The Storage Facade for static access
 pub struct StorageFacade;
@@ -92,6 +92,12 @@ impl StorageFacade {
 pub struct StorageManager {
     backends: RwLock<HashMap<String, Arc<dyn Storage>>>,
     default_disk: RwLock<String>,
+}
+
+impl Default for StorageManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl StorageManager {
