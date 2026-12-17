@@ -6,6 +6,8 @@ authors = ["Meshack Bahati Ouma <bahatikylemeshack@gmail.com>"]
 description = "File storage for Toxi with local and S3 backends"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/toxi-rs/toxi-storage"
+homepage = "https://rust-toxi.dev"
+documentation = "https://rust-toxi.dev/docs/toxi-storage"
 keywords = ["storage", "file", "s3", "upload", "web"]
 categories = ["filesystem", "web-programming"]
 
