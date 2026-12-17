@@ -1,4 +1,4 @@
-# Changelog — `toxi-storage`
+# Changelog: `toxi-storage`
 
 Per-crate history extracted from the monolith changelog
 ([meshackbahati/toxi](https://github.com/meshackbahati/toxi/blob/main/CHANGELOG.md)),
