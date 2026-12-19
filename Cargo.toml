@@ -1,6 +1,6 @@
 [package]
 name = "toxi-storage"
-version = "3.1.1"
+version = "4.0.0"
 edition = "2021"
 authors = ["Meshack Bahati Ouma <bahatikylemeshack@gmail.com>"]
 description = "File storage for Toxi with local and S3 backends"
@@ -29,5 +29,5 @@ version = "1.7.0"
 optional = true
 
 [features]
-default = ["s3"]
+default = []
 s3 = ["aws-sdk-s3", "aws-config"]
