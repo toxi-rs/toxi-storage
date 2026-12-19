@@ -1,7 +1,7 @@
 # Changelog: `toxi-storage`
 
 Per-crate history extracted from the monolith changelog
-([meshackbahati/toxi](https://github.com/meshackbahati/toxi/blob/main/CHANGELOG.md)),
+([toxi-rs/toxi-storage](https://github.com/toxi-rs/toxi-storage/blob/main/CHANGELOG.md)),
 which remains the full documentation hub.
 
 ## 4.0.0 - 2026-12-18
