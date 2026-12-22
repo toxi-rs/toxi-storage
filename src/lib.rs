@@ -1,26 +1,75 @@
 //! # Toxi Storage
 //!
-//! Unified file storage abstraction for Toxi applications.
+//! One [`Storage`] trait over local disk and S3-compatible object stores:
+//! put, get, delete, exists, metadata, list. Swap the backend without
+//! touching the code that uploads.
 //!
-//! Supports local filesystem and S3-compatible backends (AWS S3, MinIO,
-//! Cloudflare R2) through a common `Storage` trait.
+//! The [README] is the tutorial. This page is the map.
+//!
+//! [README]: https://github.com/toxi-rs/toxi-storage/blob/main/README.md
+//!
+//! ## S3 is opt in
+//!
+//! The `s3` feature is not in `default`, so the AWS SDK is not built
+//! unless you ask for it:
+//!
+//! ```toml
+//! toxi-storage = { version = "4", features = ["s3"] }
+//! ```
+//!
+//! Without it, [`s3`](self) and `S3Storage` do not exist, so a missing
+//! feature is a name resolution error where you use it rather than
+//! something that fails at runtime.
 //!
 //! ## Backends
 //!
-//! | Backend | Module | Use Case                        |
-//! |---------|--------|----------------------------------|
-//! | Local   | [`local`] | Development, single-server     |
-//! | S3      | [`s3`]    | Production, distributed storage |
+//! | Backend | Module | Feature |
+//! |---------|--------|---------|
+//! | [`LocalStorage`] | [`local`] | always |
+//! | `S3Storage` | `s3` | `s3` |
 //!
-//! ## Quick Start
-//!
-//! ```rust,ignore
+//! ```rust
+//! use bytes::Bytes;
 //! use toxi_storage::{LocalStorage, Storage};
 //!
-//! let storage = LocalStorage::new("./uploads");
-//! storage.put("avatars/user.jpg", file_bytes).await?;
-//! let data = storage.get("avatars/user.jpg").await?;
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let dir = std::env::temp_dir().join(format!("toxi-doc-{}", uuid::Uuid::new_v4()));
+//! let storage = LocalStorage::new(&dir)?;
+//!
+//! let stored = storage.put("avatars/1.png", Bytes::from_static(b"x")).await?;
+//! assert_eq!(stored.mime_type, "image/png");
+//!
+//! let data = storage.get("avatars/1.png").await?;
+//! assert_eq!(&data[..], b"x");
+//! # std::fs::remove_dir_all(&dir).ok();
+//! # Ok(())
+//! # }
 //! ```
+//!
+//! ## Paths
+//!
+//! Every path on every method of every backend goes through the same
+//! check: no empty string, no null byte, nothing absolute, and no `..`
+//! component anywhere in it. Anything else is
+//! [`StorageError::InvalidPath`].
+//!
+//! The check is lexical. It reads the string and never touches the
+//! filesystem, so it cannot know that a component is a symlink out of the
+//! root. Keep the storage root free of symlinks you did not put there.
+//!
+//! **Do not use a filename from a request as a storage path.** Generate
+//! one with [`validation::generate_filename`] and keep the original as
+//! metadata: a caller who picks the name picks the extension, and the
+//! extension is what decides the stored MIME type and what passes
+//! [`FileValidator`].
+//!
+//! ## What this crate does not do
+//!
+//! A whole file is read or written at once, in memory. No streaming, no
+//! multipart upload, no presigned URL, no range read, no copy or rename,
+//! and no recursive list. It is for avatars, attachments and documents
+//! rather than for video.
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -50,10 +99,31 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use once_cell::sync::Lazy;
 
-/// Global storage manager instance
+/// A process-wide [`StorageManager`], behind [`StorageFacade`].
 pub static STORAGE: Lazy<StorageManager> = Lazy::new(StorageManager::new);
 
-/// The Storage Facade for static access
+/// Free functions over [`STORAGE`]'s default disk.
+///
+/// No disk is registered until you register one, so a call before
+/// `STORAGE.add_disk(..)` is [`StorageError::Other`] rather than a panic
+/// or a silent write somewhere unexpected. Register your disks once at
+/// startup.
+///
+/// ```rust
+/// use toxi_storage::{StorageFacade, STORAGE};
+///
+/// # #[tokio::main]
+/// # async fn main() {
+/// // Nothing registered yet.
+/// assert!(StorageFacade::default().await.is_err());
+///
+/// # let dir = std::env::temp_dir().join(format!("toxi-doc-{}", uuid::Uuid::new_v4()));
+/// # let local = toxi_storage::LocalStorage::new(&dir).unwrap();
+/// STORAGE.add_disk("local", std::sync::Arc::new(local)).await;
+/// assert!(StorageFacade::default().await.is_ok());
+/// # std::fs::remove_dir_all(&dir).ok();
+/// # }
+/// ```
 pub struct StorageFacade;
 
 impl StorageFacade {
@@ -88,7 +158,29 @@ impl StorageFacade {
     }
 }
 
-/// Manager for configuring different storage backends
+/// Several backends by name, with one default.
+///
+/// ```rust
+/// use std::sync::Arc;
+/// use toxi_storage::{LocalStorage, StorageManager};
+///
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let dir = std::env::temp_dir().join(format!("toxi-doc-{}", uuid::Uuid::new_v4()));
+/// let manager = StorageManager::new();
+/// manager.add_disk("local", Arc::new(LocalStorage::new(&dir)?)).await;
+/// manager.set_default("local").await;
+///
+/// assert!(manager.default_disk().await.is_some());
+/// assert!(manager.disk("nowhere").await.is_none());
+/// # std::fs::remove_dir_all(&dir).ok();
+/// # Ok(())
+/// # }
+/// ```
+///
+/// The default disk name starts as `"local"`, but no disk is registered
+/// until you register one, so [`default_disk`](Self::default_disk) is
+/// `None` on a fresh manager.
 pub struct StorageManager {
     backends: RwLock<HashMap<String, Arc<dyn Storage>>>,
     default_disk: RwLock<String>,
@@ -131,78 +223,123 @@ impl StorageManager {
     }
 }
 
-/// Storage trait for file operations
+/// What every storage backend can do.
+///
+/// Implemented here by [`LocalStorage`] and, behind the `s3` feature, by
+/// `S3Storage`. Object safe, so `Arc<dyn Storage>` works and is how
+/// [`StorageManager`] holds backends.
+///
+/// # What an implementation owes a caller
+///
+/// So that swapping backends changes nothing but the constructor:
+///
+/// - **Validate the path on every method, before anything else.** Not
+///   just `put`: a traversal in a `get` or a `delete` is as bad as one in
+///   a write. Reject an empty path, a null byte, anything absolute, and
+///   any `..` component.
+/// - **Missing is [`StorageError::NotFound`]** from `get`, `delete` and
+///   `metadata`, `Ok(false)` from `exists`, and an empty `Vec` from
+///   `list`.
+/// - **Return paths from `list` that you would accept back.** A caller
+///   will feed them straight to `get`.
+/// - **Set `mime_type` from the path** unless your storage records the
+///   real one, with `mime_guess::from_path(path).first_or_octet_stream()`,
+///   so results match the built-in backends.
+/// - **Set `url` to `None`** unless the object really is reachable at one.
+///
+/// The README has a complete worked implementation.
 #[async_trait]
 pub trait Storage: Send + Sync {
-    /// Store a file
+    /// Write a file, replacing whatever was at that path.
     async fn put(&self, path: &str, data: Bytes) -> Result<StoredFile>;
-    
-    /// Retrieve a file
+
+    /// Read a whole file into memory.
+    ///
+    /// [`StorageError::NotFound`] if it is not there.
     async fn get(&self, path: &str) -> Result<Bytes>;
-    
-    /// Delete a file
+
+    /// Remove a file.
+    ///
+    /// [`StorageError::NotFound`] if it is not there, rather than a
+    /// silent success. Check [`exists`](Self::exists) first if you want
+    /// delete-if-present.
     async fn delete(&self, path: &str) -> Result<()>;
-    
-    /// Check if file exists
+
+    /// Whether a file is at that path.
     async fn exists(&self, path: &str) -> Result<bool>;
-    
-    /// Get file metadata
+
+    /// Size, MIME type and timestamps.
+    ///
+    /// [`StorageError::NotFound`] if it is not there.
     async fn metadata(&self, path: &str) -> Result<FileMetadata>;
-    
-    /// List files in directory
+
+    /// The entries under a prefix, as paths you can pass back to `get`.
+    ///
+    /// Not recursive on local disk, where it reads one directory. On S3
+    /// it is a true key prefix and returns a single page of results.
+    /// An empty `Vec` rather than an error when there is nothing there.
     async fn list(&self, prefix: &str) -> Result<Vec<String>>;
 }
 
-/// Stored file information
+/// What [`Storage::put`] reports about the file it just wrote.
 #[derive(Debug, Clone)]
 pub struct StoredFile {
-    /// Relative path of the stored file
+    /// The path as it was passed in, relative to the storage root.
     pub path: String,
-    /// File size in bytes
+    /// Size in bytes.
     pub size: u64,
-    /// MIME type of the file
+    /// Guessed from the path's extension, never from the bytes.
     pub mime_type: String,
-    /// Optional public URL for accessing the file
+    /// `None` from local storage, and from S3 unless the config has a
+    /// `public_url`.
     pub url: Option<String>,
 }
 
-/// File metadata
+/// What [`Storage::metadata`] knows about a file.
 #[derive(Debug, Clone)]
 pub struct FileMetadata {
-    /// File size in bytes
+    /// Size in bytes.
     pub size: u64,
-    /// MIME type of the file
+    /// Guessed from the path's extension on local disk; reported by the
+    /// service on S3.
     pub mime_type: String,
-    /// Unix timestamp of file creation, if available
+    /// Unix seconds, where the platform records it. Always `None` from
+    /// S3, which keeps no creation time.
     pub created_at: Option<u64>,
-    /// Unix timestamp of last modification, if available
+    /// Unix seconds of the last write, where it is available.
     pub modified_at: Option<u64>,
 }
 
-/// Storage errors
+/// What can go wrong.
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
-    /// File not found
+    /// No file at that path. From `get`, `delete` and `metadata`.
     #[error("File not found: {0}")]
     NotFound(String),
-    
-    /// I/O error
+
+    /// The filesystem said no.
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
-    
-    /// Invalid path
+
+    /// The path was empty, absolute, held a null byte, or had a `..`
+    /// component. See the crate docs on paths.
     #[error("Invalid path: {0}")]
     InvalidPath(String),
-    
-    /// Validation error
+
+    /// A [`FileValidator`] rule refused the file.
     #[error("Validation error: {0}")]
     Validation(String),
 
-    /// S3 error
+    /// The object store said no.
+    ///
+    /// A missing object is reported as [`NotFound`](Self::NotFound) when
+    /// the service words the error the way AWS does. Something else
+    /// S3-compatible may word it differently and arrive here instead.
     #[error("S3 error: {0}")]
     S3(String),
-    
-    /// Other storage error
+
+    /// Anything else, including a [`StorageFacade`] call with no default
+    /// disk registered.
     #[error("Storage error: {0}")]
     Other(String),
 }
@@ -252,4 +389,15 @@ mod tests {
     fn validate_storage_path_accepts_relative_path() {
         assert!(validate_storage_path("images/logo.png").is_ok());
     }
+}
+
+/// The README is compiled by `cargo test --doc`, so an example that stops
+/// compiling fails the build rather than the reader.
+#[cfg(doctest)]
+mod prose {
+    #[doc = include_str!("../README.md")]
+    pub struct Readme;
+
+    #[doc = include_str!("../docs/writing-a-backend.md")]
+    pub struct WritingABackend;
 }

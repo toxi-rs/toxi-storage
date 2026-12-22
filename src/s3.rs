@@ -1,7 +1,28 @@
-//! S3-compatible storage backend
+//! The S3 backend. Requires the `s3` feature, which is not in `default`.
 //!
-//! This module provides S3 storage support for the toxi-storage crate.
-//! Requires the `s3` feature to be enabled.
+//! ```toml
+//! toxi-storage = { version = "4", features = ["s3"] }
+//! ```
+//!
+//! Credentials come from the AWS SDK's default chain: environment
+//! variables, a profile, or the instance role. Nothing here takes a key
+//! directly. [`S3Config::with_endpoint`] points the client at anything
+//! else that speaks the S3 API, such as MinIO or Cloudflare R2.
+//!
+//! # Four differences from local disk
+//!
+//! - [`list`](S3Storage::list) returns **one page**. It is a single
+//!   `ListObjectsV2` with no continuation, so a prefix with more objects
+//!   than one response holds comes back truncated, at 1000 keys on AWS.
+//!   Paginate with the SDK directly if you need the whole prefix.
+//! - `list` takes a true key prefix, not a directory, so `list("avatars")`
+//!   matches `avatars/1.png` and `avatars-old.png` alike.
+//! - [`metadata`](S3Storage::metadata) never fills `created_at`: S3
+//!   records a last modified time and no creation time.
+//! - [`exists`](S3Storage::exists) and [`get`](S3Storage::get) recognise a
+//!   missing object by matching the error text for `NotFound` and
+//!   `NoSuchKey`. A service that words it differently surfaces as
+//!   [`StorageError::S3`] rather than as `NotFound` or `Ok(false)`.
 
 use crate::{validate_storage_path, Storage, StoredFile, FileMetadata, Result, StorageError};
 use async_trait::async_trait;
@@ -9,7 +30,20 @@ use bytes::Bytes;
 use aws_sdk_s3::Client;
 use aws_sdk_s3::primitives::ByteStream;
 
-/// S3 storage configuration
+/// Bucket, region, and where to reach them.
+///
+/// ```rust
+/// use toxi_storage::s3::S3Config;
+///
+/// # fn main() {
+/// let aws = S3Config::new("my-bucket", "us-east-1")
+///     .with_public_url("https://cdn.example.com");
+///
+/// let minio = S3Config::new("uploads", "us-east-1")
+///     .with_endpoint("http://localhost:9000");
+/// # let _ = (aws, minio);
+/// # }
+/// ```
 #[derive(Debug, Clone)]
 pub struct S3Config {
     /// S3 bucket name
@@ -39,7 +73,10 @@ impl S3Config {
         self
     }
 
-    /// Set a public URL base for generating public URLs
+    /// The base a stored object is publicly reachable at.
+    ///
+    /// Sets [`StoredFile::url`](crate::StoredFile::url) to
+    /// `<base>/<bucket>/<path>`. Without it that field stays `None`.
     pub fn with_public_url(mut self, url: impl Into<String>) -> Self {
         self.public_url = Some(url.into());
         self
