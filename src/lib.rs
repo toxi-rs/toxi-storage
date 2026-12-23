@@ -276,7 +276,8 @@ pub trait Storage: Send + Sync {
     /// The entries under a prefix, as paths you can pass back to `get`.
     ///
     /// Not recursive on local disk, where it reads one directory. On S3
-    /// it is a true key prefix and returns a single page of results.
+    /// it is a true key prefix, and the whole prefix comes back however
+    /// many pages the service splits it into.
     /// An empty `Vec` rather than an error when there is nothing there.
     async fn list(&self, prefix: &str) -> Result<Vec<String>>;
 }
@@ -303,8 +304,9 @@ pub struct FileMetadata {
     /// Guessed from the path's extension on local disk; reported by the
     /// service on S3.
     pub mime_type: String,
-    /// Unix seconds, where the platform records it. Always `None` from
-    /// S3, which keeps no creation time.
+    /// Unix seconds, where the platform records it. On S3 it is the same
+    /// instant as `modified_at`: one write replaces the whole object, so
+    /// the object now there was created when it was last written.
     pub created_at: Option<u64>,
     /// Unix seconds of the last write, where it is available.
     pub modified_at: Option<u64>,
@@ -332,9 +334,8 @@ pub enum StorageError {
 
     /// The object store said no.
     ///
-    /// A missing object is reported as [`NotFound`](Self::NotFound) when
-    /// the service words the error the way AWS does. Something else
-    /// S3-compatible may word it differently and arrive here instead.
+    /// A missing object is [`NotFound`](Self::NotFound) instead, off the
+    /// SDK's own typed error rather than the wording of a message.
     #[error("S3 error: {0}")]
     S3(String),
 

@@ -9,20 +9,18 @@
 //! directly. [`S3Config::with_endpoint`] points the client at anything
 //! else that speaks the S3 API, such as MinIO or Cloudflare R2.
 //!
-//! # Four differences from local disk
+//! # Three differences from local disk
 //!
-//! - [`list`](S3Storage::list) returns **one page**. It is a single
-//!   `ListObjectsV2` with no continuation, so a prefix with more objects
-//!   than one response holds comes back truncated, at 1000 keys on AWS.
-//!   Paginate with the SDK directly if you need the whole prefix.
+//! - [`list`](S3Storage::list) follows the continuation token until the
+//!   listing is complete, so it returns the whole prefix and costs one
+//!   request per page the service pages it into, 1000 keys at a time on
+//!   AWS. The whole listing is held in memory.
 //! - `list` takes a true key prefix, not a directory, so `list("avatars")`
 //!   matches `avatars/1.png` and `avatars-old.png` alike.
-//! - [`metadata`](S3Storage::metadata) never fills `created_at`: S3
-//!   records a last modified time and no creation time.
-//! - [`exists`](S3Storage::exists) and [`get`](S3Storage::get) recognise a
-//!   missing object by matching the error text for `NotFound` and
-//!   `NoSuchKey`. A service that words it differently surfaces as
-//!   [`StorageError::S3`] rather than as `NotFound` or `Ok(false)`.
+//! - [`metadata`](S3Storage::metadata) reports the same instant for
+//!   `created_at` and `modified_at`. S3 keeps one timestamp, and a write
+//!   replaces the whole object, so the object now there was created when
+//!   it was last modified.
 
 use crate::{validate_storage_path, Storage, StoredFile, FileMetadata, Result, StorageError};
 use async_trait::async_trait;
@@ -105,6 +103,15 @@ impl S3Storage {
         Ok(Self { client, config })
     }
 
+    /// Wrap a client built elsewhere.
+    ///
+    /// [`new`](Self::new) is the usual way in. This one is for a client
+    /// that needs something [`S3Config`] does not reach: a retry policy,
+    /// a timeout, a credentials provider of your own.
+    pub fn from_client(client: Client, config: S3Config) -> Self {
+        Self { client, config }
+    }
+
     /// Generate a public URL for the file
     fn public_url(&self, path: &str) -> Option<String> {
         self.config.public_url.as_ref().map(|base| {
@@ -151,7 +158,7 @@ impl Storage for S3Storage {
             .send()
             .await
             .map_err(|e| {
-                if e.to_string().contains("NoSuchKey") {
+                if e.as_service_error().is_some_and(|err| err.is_no_such_key()) {
                     StorageError::NotFound(path.to_string())
                 } else {
                     StorageError::S3(format!("get failed: {e}"))
@@ -192,7 +199,7 @@ impl Storage for S3Storage {
 
         match result {
             Ok(_) => Ok(true),
-            Err(e) if e.to_string().contains("NotFound") => Ok(false),
+            Err(e) if e.as_service_error().is_some_and(|err| err.is_not_found()) => Ok(false),
             Err(e) => Err(StorageError::S3(format!("exists check failed: {e}"))),
         }
     }
@@ -206,7 +213,7 @@ impl Storage for S3Storage {
             .send()
             .await
             .map_err(|e| {
-                if e.to_string().contains("NotFound") {
+                if e.as_service_error().is_some_and(|err| err.is_not_found()) {
                     StorageError::NotFound(path.to_string())
                 } else {
                     StorageError::S3(format!("metadata failed: {e}"))
@@ -218,11 +225,15 @@ impl Storage for S3Storage {
             .map(|s| s.to_string())
             .unwrap_or_else(|| "application/octet-stream".to_string());
 
+        // One timestamp, two fields: writing an object replaces it, so
+        // the object now there came into being when it was last written.
+        let modified_at = response.last_modified().map(|t| t.secs() as u64);
+
         Ok(FileMetadata {
             size: response.content_length().unwrap_or(0) as u64,
             mime_type,
-            created_at: None, // S3 doesn't provide creation time
-            modified_at: response.last_modified().map(|t| t.secs() as u64),
+            created_at: modified_at,
+            modified_at,
         })
     }
 
@@ -230,21 +241,33 @@ impl Storage for S3Storage {
         if !prefix.is_empty() {
             validate_storage_path(prefix)?;
         }
-        let response = self.client
-            .list_objects_v2()
-            .bucket(&self.config.bucket)
-            .prefix(prefix)
-            .send()
-            .await
-            .map_err(|e| StorageError::S3(format!("list failed: {e}")))?;
+        let mut files = Vec::new();
+        let mut token = None;
 
-        let files = response
-            .contents()
-            .iter()
-            .filter_map(|obj| obj.key().map(|k| k.to_string()))
-            .collect();
+        loop {
+            let response = self.client
+                .list_objects_v2()
+                .bucket(&self.config.bucket)
+                .prefix(prefix)
+                .set_continuation_token(token)
+                .send()
+                .await
+                .map_err(|e| StorageError::S3(format!("list failed: {e}")))?;
 
-        Ok(files)
+            files.extend(
+                response
+                    .contents()
+                    .iter()
+                    .filter_map(|obj| obj.key().map(|k| k.to_string())),
+            );
+
+            // is_truncated is advisory. The token is what says there is
+            // another page.
+            token = response.next_continuation_token().map(|t| t.to_string());
+            if token.is_none() {
+                return Ok(files);
+            }
+        }
     }
 }
 

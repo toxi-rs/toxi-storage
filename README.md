@@ -178,21 +178,24 @@ let r2 = S3Config::new("uploads", "auto")
 # fn main() {}
 ```
 
-Four differences from local disk to plan for:
+Three differences from local disk to plan for:
 
-- **`list` returns one page.** It is a single `ListObjectsV2` with no
-  continuation, so a prefix with more objects than the service returns in
-  one response comes back truncated, at 1000 keys on AWS. Paginate with the
-  SDK directly if you need the whole prefix.
+- **`list` returns the whole prefix**, following the continuation token
+  until the service stops offering one. That is one request per page, 1000
+  keys at a time on AWS, and the whole listing is held in memory, so a
+  prefix with a million keys under it is a million strings and a thousand
+  round trips. Narrow the prefix if that is the shape of your bucket.
 - **`list` takes a true prefix, not a directory.** S3 has no directories,
   so `list("avatars")` matches `avatars/1.png` and `avatars-old.png` alike.
-- **`metadata().created_at` is always `None`.** S3 records a last modified
-  time and no creation time.
-- **`exists` and `get` recognise a missing object by matching the error
-  text** for `NotFound` and `NoSuchKey`. An error the service words
-  differently surfaces as `StorageError::S3` rather than as `NotFound` or
-  `Ok(false)`, so handle both when you are talking to something other than
-  AWS.
+- **`metadata().created_at` is the last modified time**, because S3 keeps
+  one timestamp and a write replaces the whole object.
+
+A missing object is `StorageError::NotFound` from `get` and `metadata` and
+`Ok(false)` from `exists`, taken from the SDK's typed error rather than
+from the wording of a message, so an S3-compatible service that phrases it
+its own way still comes back as missing. `S3Storage::from_client` takes a
+client you configured yourself, for a retry policy or a timeout this
+config does not reach.
 
 ## Path safety
 
