@@ -264,7 +264,7 @@ list. Use the AWS SDK directly for those.
 ## Your own backend
 
 Implement `Storage` and add it to a `StorageManager` like the built-in
-ones. [docs/writing-a-backend.md](docs/writing-a-backend.md) has a full
+ones. [docs/writing-a-backend.md](https://github.com/toxi-rs/toxi-storage/blob/main/docs/writing-a-backend.md) has a full
 in-memory example that also works as a test double.
 
 ## Feature flags
