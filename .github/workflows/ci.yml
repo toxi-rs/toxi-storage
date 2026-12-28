@@ -17,3 +17,5 @@ jobs:
         run: cargo check --all-targets
       - name: Run tests
         run: cargo test
+      - name: Doctests with s3
+        run: cargo test --doc --features s3
