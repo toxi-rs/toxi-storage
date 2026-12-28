@@ -1,15 +1,10 @@
-# Writing a storage backend of your own
+# Writing your own storage backend
 
-`Storage` is public and object safe, so a backend outside this crate drops
-straight into a `StorageManager` alongside the built-in ones. Implement it
-for GCS, for Azure Blob, for a content-addressed store, or for the
-in-memory double below.
+Implement `Storage` to store files anywhere: Google Cloud Storage, Azure
+Blob, a database, or memory. Your backend then works with
+`StorageManager` and any code that takes `Arc<dyn Storage>`.
 
-See the [README](../README.md) for the trait from the caller's side.
-
-`Storage` is public and object safe, so a backend outside this crate drops
-straight into a `StorageManager`. Here is a complete one, which is also
-useful on its own as a test double:
+Here is a complete in-memory backend. It is also handy as a test double.
 
 ```rust
 use async_trait::async_trait;
@@ -26,8 +21,7 @@ pub struct MemoryStorage {
 }
 
 impl MemoryStorage {
-    /// Refuse the paths the built-in backends refuse, so a caller can
-    /// swap this in without the rules changing underneath them.
+    /// Refuse the same paths the built-in backends refuse.
     fn check(path: &str) -> Result<()> {
         use std::path::{Component, Path};
         if path.is_empty() || path.contains('\0') {
@@ -82,7 +76,7 @@ impl Storage for MemoryStorage {
 
     async fn delete(&self, path: &str) -> Result<()> {
         Self::check(path)?;
-        // NotFound, not a silent success: the built-in backends agree.
+        // A missing file is NotFound, as in the built-in backends.
         self.files
             .lock()
             .expect("not poisoned")
@@ -145,17 +139,16 @@ assert!(manager.disk("mem").await.is_some());
 # }
 ```
 
-Five things to match, so a caller can swap backends without changing
-anything around them:
+## Rules to follow
 
-- **Validate the path on every method, before anything else.** Not just
-  `put`. A traversal in a `get` or a `delete` is as bad as one in a write.
-  `toxi_storage`'s own check is `pub(crate)`, so copy the rules as above.
-- **Missing is `StorageError::NotFound` for `get`, `delete` and
-  `metadata`, `Ok(false)` for `exists`, and an empty `Vec` for `list`.**
-- **Return paths from `list` that you would accept back.** A caller will
-  feed them straight to `get`.
-- **Set `mime_type` from the path**, unless your storage records the real
-  one. `mime_guess::from_path(path).first_or_octet_stream()` is what the
-  built-in backends use, so results match.
-- **Set `url` to `None` unless the object really is reachable at one.**
+Match these so your backend can replace a built-in one with no other
+code changes:
+
+- Check the path on every method first. Refuse an empty path, a null
+  byte, an absolute path and any `..` part, as `check` does above.
+- A missing file is `StorageError::NotFound` from `get`, `delete` and
+  `metadata`, `Ok(false)` from `exists`, and an empty `Vec` from `list`.
+- Paths returned by `list` should be accepted by `get`.
+- Set `mime_type` with `mime_guess::from_path(path).first_or_octet_stream()`
+  unless you store the real type.
+- Set `url` to `None` unless the file is really reachable at a URL.

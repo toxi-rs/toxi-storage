@@ -1,32 +1,19 @@
 //! # Toxi Storage
 //!
-//! One [`Storage`] trait over local disk and S3-compatible object stores:
-//! put, get, delete, exists, metadata, list. Swap the backend without
-//! touching the code that uploads.
-//!
-//! The [README] is the tutorial. This page is the map.
-//!
-//! [README]: https://github.com/toxi-rs/toxi-storage/blob/main/README.md
-//!
-//! ## S3 is opt in
-//!
-//! The `s3` feature is not in `default`, so the AWS SDK is not built
-//! unless you ask for it:
+//! File storage for Toxi apps. One [`Storage`] trait with a local disk
+//! backend and an S3 backend, so you can switch where files go without
+//! changing the code that uploads them.
 //!
 //! ```toml
+//! toxi-storage = "4"
+//! # or, with S3:
 //! toxi-storage = { version = "4", features = ["s3"] }
 //! ```
 //!
-//! Without it, [`s3`](self) and `S3Storage` do not exist, so a missing
-//! feature is a name resolution error where you use it rather than
-//! something that fails at runtime.
-//!
-//! ## Backends
-//!
-//! | Backend | Module | Feature |
-//! |---------|--------|---------|
-//! | [`LocalStorage`] | [`local`] | always |
-//! | `S3Storage` | `s3` | `s3` |
+//! | Backend | Feature |
+//! |---------|---------|
+//! | [`LocalStorage`] | always |
+//! | `S3Storage` | `s3` |
 //!
 //! ```rust
 //! use bytes::Bytes;
@@ -49,27 +36,23 @@
 //!
 //! ## Paths
 //!
-//! Every path on every method of every backend goes through the same
-//! check: no empty string, no null byte, nothing absolute, and no `..`
-//! component anywhere in it. Anything else is
-//! [`StorageError::InvalidPath`].
+//! Every method refuses an empty path, a null byte, an absolute path and
+//! any `..` part with [`StorageError::InvalidPath`]. The check does not
+//! follow symlinks, so keep the storage root free of ones you did not
+//! create.
 //!
-//! The check is lexical. It reads the string and never touches the
-//! filesystem, so it cannot know that a component is a symlink out of the
-//! root. Keep the storage root free of symlinks you did not put there.
-//!
-//! **Do not use a filename from a request as a storage path.** Generate
-//! one with [`validation::generate_filename`] and keep the original as
-//! metadata: a caller who picks the name picks the extension, and the
-//! extension is what decides the stored MIME type and what passes
+//! Do not use a filename from a request as the storage path. Make one
+//! with [`validation::generate_filename`] and check uploads with
 //! [`FileValidator`].
 //!
-//! ## What this crate does not do
+//! ## Limits
 //!
-//! A whole file is read or written at once, in memory. No streaming, no
-//! multipart upload, no presigned URL, no range read, no copy or rename,
-//! and no recursive list. It is for avatars, attachments and documents
-//! rather than for video.
+//! Files are read and written whole, in memory. There is no streaming,
+//! multipart upload, presigned URL, range read, copy, rename or recursive
+//! list.
+//!
+//! See the [README](https://github.com/toxi-rs/toxi-storage/blob/main/README.md)
+//! for more examples.
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -229,9 +212,9 @@ impl StorageManager {
 /// `S3Storage`. Object safe, so `Arc<dyn Storage>` works and is how
 /// [`StorageManager`] holds backends.
 ///
-/// # What an implementation owes a caller
+/// # Implementing it
 ///
-/// So that swapping backends changes nothing but the constructor:
+/// So your backend can replace a built-in one:
 ///
 /// - **Validate the path on every method, before anything else.** Not
 ///   just `put`: a traversal in a `get` or a `delete` is as bad as one in
@@ -247,7 +230,7 @@ impl StorageManager {
 ///   so results match the built-in backends.
 /// - **Set `url` to `None`** unless the object really is reachable at one.
 ///
-/// The README has a complete worked implementation.
+/// `docs/writing-a-backend.md` has a complete example.
 #[async_trait]
 pub trait Storage: Send + Sync {
     /// Write a file, replacing whatever was at that path.
@@ -392,8 +375,7 @@ mod tests {
     }
 }
 
-/// The README is compiled by `cargo test --doc`, so an example that stops
-/// compiling fails the build rather than the reader.
+/// The README and docs pages are compiled as doctests.
 #[cfg(doctest)]
 mod prose {
     #[doc = include_str!("../README.md")]

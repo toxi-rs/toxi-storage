@@ -1,53 +1,23 @@
 # toxi-storage
 
-One `Storage` trait over local disk and S3: put, get, delete, exists,
-metadata, list. Swap the backend without touching the code that uploads.
+File storage for Toxi apps. One `Storage` trait with a local disk backend
+and an S3 backend, so you can switch where files go without changing the
+code that uploads them.
+
+## Install
 
 ```toml
 [dependencies]
 toxi-storage = "4"
-```
 
-## Contents
-
-- [S3 is opt in](#s3-is-opt-in)
-- [The trait](#the-trait)
-- [Local disk](#local-disk)
-- [S3 and S3-compatible services](#s3-and-s3-compatible-services)
-- [Path safety](#path-safety)
-- [Validating an upload](#validating-an-upload)
-- [Named disks](#named-disks)
-- [What this crate does not do](#what-this-crate-does-not-do)
-- [Writing a backend of your own](#writing-a-backend-of-your-own), in full
-  in [docs/writing-a-backend.md](docs/writing-a-backend.md)
-
-## S3 is opt in
-
-**`s3` left the default features in 4.0.0, so the AWS SDK is not built
-unless you ask for it.** A project that only writes to local disk no longer
-compiles `aws-sdk-s3` and `aws-config`, which is the largest thing this
-crate could pull in.
-
-```toml
-# Local disk only. No AWS SDK anywhere in the build.
-toxi-storage = "4"
-
-# With the S3 backend.
+# With the S3 backend
 toxi-storage = { version = "4", features = ["s3"] }
 ```
 
-Through the facade, `storage` is local disk only and `storage-s3` adds the
-S3 backend. Neither is in `default`:
+Through the `toxi` crate, use the `storage` feature for local disk or
+`storage-s3` to add S3.
 
-```toml
-toxi = { version = "4", features = ["storage-s3"] }
-```
-
-Without the feature, `toxi_storage::s3` and `toxi_storage::S3Storage` do
-not exist, so a missing feature is a name resolution error at the point you
-use it rather than something that fails at runtime.
-
-## The trait
+## Quick start
 
 ```rust
 use bytes::Bytes;
@@ -68,10 +38,7 @@ let data = storage.get("avatars/1.png").await?;
 assert_eq!(&data[..], b"not really a png");
 
 assert!(storage.exists("avatars/1.png").await?);
-
-let meta = storage.metadata("avatars/1.png").await?;
-assert_eq!(meta.size, 16);
-
+assert_eq!(storage.metadata("avatars/1.png").await?.size, 16);
 assert_eq!(storage.list("avatars").await?, vec!["avatars/1.png".to_string()]);
 
 storage.delete("avatars/1.png").await?;
@@ -81,27 +48,21 @@ assert!(!storage.exists("avatars/1.png").await?);
 # }
 ```
 
-| Method     | Returns             | Missing file                      |
-|------------|---------------------|-----------------------------------|
-| `put`      | `StoredFile`        | n/a, it creates one                |
-| `get`      | `Bytes`             | `StorageError::NotFound`           |
-| `delete`   | `()`                | `StorageError::NotFound`           |
-| `exists`   | `bool`              | `Ok(false)`                        |
-| `metadata` | `FileMetadata`      | `StorageError::NotFound`           |
-| `list`     | `Vec<String>`       | an empty `Vec`                     |
+## The methods
 
-`delete` on a file that is not there is an error, not a no-op. If you want
-delete-if-present, check `exists` first or match on `NotFound`.
+| Method     | Returns        | When the file is missing   |
+|------------|----------------|----------------------------|
+| `put`      | `StoredFile`   | creates it                 |
+| `get`      | `Bytes`        | `StorageError::NotFound`   |
+| `delete`   | `()`           | `StorageError::NotFound`   |
+| `exists`   | `bool`         | `Ok(false)`                |
+| `metadata` | `FileMetadata` | `StorageError::NotFound`   |
+| `list`     | `Vec<String>`  | an empty `Vec`             |
 
-The `mime_type` on both `StoredFile` and `FileMetadata` for local storage
-is guessed from the path's extension, never from the bytes. See
-[Validating an upload](#validating-an-upload).
+`mime_type` is guessed from the file extension. `StoredFile::url` is set
+only by S3 with a `public_url` configured.
 
-`StoredFile::url` is `None` from local storage, and from S3 it is set only
-when the config has a `public_url`.
-
-`Storage` is object safe, so `Arc<dyn Storage>` works and is how
-`StorageManager` holds backends.
+`Storage` is object safe, so you can hold any backend as `Arc<dyn Storage>`.
 
 ## Local disk
 
@@ -111,31 +72,27 @@ use toxi_storage::{LocalStorage, Storage};
 # #[tokio::main]
 # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 # let dir = std::env::temp_dir().join(format!("toxi-doc-{}", uuid::Uuid::new_v4()));
-// The root is created if it is not there.
+// The root directory is created if it does not exist.
 let storage = LocalStorage::new(&dir)?;
 
-// Parent directories are created on put.
+// So are parent directories on put.
 storage.put("a/b/c.txt", bytes::Bytes::from_static(b"x")).await?;
 assert!(storage.exists("a/b/c.txt").await?);
+
+// list reads one directory, not the whole tree.
+assert_eq!(storage.list("a").await?, vec!["a/b".to_string()]);
 # std::fs::remove_dir_all(&dir).ok();
 # Ok(())
 # }
 ```
 
-Two things about `list`.
-
-**It is not recursive.** It reads one directory and returns its entries,
-so `list("a")` above returns `a/b`, the directory, not `a/b/c.txt`. An
-empty prefix lists the root. Walk the tree yourself if you need everything.
-
-**Entries are root-relative, with separators normalised to `/`**, so the
-strings it hands back are the same ones you pass to `get` and `delete`.
-
-A `get` reads the whole file into memory in one allocation, sized from the
-file's own metadata and capped at 256 MiB of preallocation so a wrong or
-hostile size does not reserve the machine.
+Paths returned by `list` use `/` and are relative to the root, so you can
+pass them straight back to `get` or `delete`. An empty prefix lists the
+root.
 
 ## S3 and S3-compatible services
+
+Needs the `s3` feature.
 
 ```rust,no_run
 # #[cfg(feature = "s3")]
@@ -157,11 +114,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 # fn main() {}
 ```
 
-Credentials come from the AWS SDK's default chain, so environment
-variables, a profile, or the instance role, the same as any other AWS tool.
-Nothing here takes a key directly.
+Credentials come from the standard AWS chain: environment variables, a
+profile, or an instance role.
 
-`with_endpoint` points the client at anything that speaks the S3 API:
+Use `with_endpoint` for MinIO, Cloudflare R2 or any other S3-compatible
+service:
 
 ```rust,no_run
 # #[cfg(feature = "s3")]
@@ -178,30 +135,21 @@ let r2 = S3Config::new("uploads", "auto")
 # fn main() {}
 ```
 
-Three differences from local disk to plan for:
+To set your own retry policy or timeout, build an `aws_sdk_s3::Client`
+yourself and pass it to `S3Storage::from_client`.
 
-- **`list` returns the whole prefix**, following the continuation token
-  until the service stops offering one. That is one request per page, 1000
-  keys at a time on AWS, and the whole listing is held in memory, so a
-  prefix with a million keys under it is a million strings and a thousand
-  round trips. Narrow the prefix if that is the shape of your bucket.
-- **`list` takes a true prefix, not a directory.** S3 has no directories,
-  so `list("avatars")` matches `avatars/1.png` and `avatars-old.png` alike.
-- **`metadata().created_at` is the last modified time**, because S3 keeps
-  one timestamp and a write replaces the whole object.
+Things that differ from local disk:
 
-A missing object is `StorageError::NotFound` from `get` and `metadata` and
-`Ok(false)` from `exists`, taken from the SDK's typed error rather than
-from the wording of a message, so an S3-compatible service that phrases it
-its own way still comes back as missing. `S3Storage::from_client` takes a
-client you configured yourself, for a retry policy or a timeout this
-config does not reach.
+- `list` matches a key prefix, not a directory, and returns every match.
+  `list("avatars")` finds both `avatars/1.png` and `avatars-old.png`.
+- `list` loads all matching keys into memory. Keep prefixes narrow on big
+  buckets.
+- `metadata().created_at` is the object's last modified time.
 
-## Path safety
+## Safe paths
 
-**Every path, on every backend and every method, is checked before
-anything happens to it.** Four things are refused with
-`StorageError::InvalidPath`:
+Every method on every backend refuses an empty path, a null byte, an
+absolute path, or any `..` part, with `StorageError::InvalidPath`.
 
 ```rust
 use toxi_storage::{LocalStorage, Storage};
@@ -212,13 +160,12 @@ use toxi_storage::{LocalStorage, Storage};
 let storage = LocalStorage::new(&dir)?;
 let data = bytes::Bytes::from_static(b"x");
 
-assert!(storage.put("", data.clone()).await.is_err(), "empty");
-assert!(storage.put("/etc/passwd", data.clone()).await.is_err(), "absolute");
-assert!(storage.put("../escape", data.clone()).await.is_err(), "parent dir");
-assert!(storage.put("a/../../escape", data.clone()).await.is_err(), "anywhere in it");
-assert!(storage.put("a\0b", data.clone()).await.is_err(), "null byte");
+assert!(storage.put("", data.clone()).await.is_err());
+assert!(storage.put("/etc/passwd", data.clone()).await.is_err());
+assert!(storage.put("../escape", data.clone()).await.is_err());
+assert!(storage.put("a/../../escape", data.clone()).await.is_err());
+assert!(storage.put("a\0b", data.clone()).await.is_err());
 
-// A plain relative path is fine, and so is a redundant ./
 assert!(storage.put("images/logo.png", data.clone()).await.is_ok());
 assert!(storage.put("./images/logo.png", data).await.is_ok());
 # std::fs::remove_dir_all(&dir).ok();
@@ -226,58 +173,27 @@ assert!(storage.put("./images/logo.png", data).await.is_ok());
 # }
 ```
 
-That stops the obvious traversal. It does not make an arbitrary
-user-supplied string safe to use as a path, and there are three reasons.
+The check reads the string only and does not follow symlinks, so keep the
+storage root free of symlinks you did not create.
 
-**The check is lexical.** It reads the string and never touches the
-filesystem, so it cannot know that a component is a symlink pointing out of
-the root. A root containing `uploads/link -> /etc` makes `link/passwd` a
-perfectly valid relative path that lands outside. Keep the storage root
-free of symlinks you did not put there, and do not let uploads create them.
-
-**`put` creates parent directories.** A path a caller controls is a
-directory tree a caller controls, inside your root. That is usually fine
-and occasionally is not, on a filesystem with a limit on directory depth or
-inode count.
-
-**A caller who picks the name picks the extension**, and the extension is
-what decides the stored MIME type and what passes
-[validation](#validating-an-upload).
-
-So: **do not use a filename from a request as a storage path.** Generate
-one and keep the original as metadata:
+Do not use a filename from a request as the storage path. Generate one:
 
 ```rust
 use toxi_storage::validation::generate_filename;
 
 # fn main() {
-// Whatever the browser sent, this is what you store it as.
-let name = generate_filename("../../etc/passwd.PNG");
-assert!(name.ends_with(".png"), "extension kept, lowercased: {name}");
-assert!(!name.contains('/'), "and nothing else survives: {name}");
-
-let no_extension = generate_filename("passwd");
-assert_eq!(no_extension.len(), 36, "a bare uuid");
-# }
-```
-
-`generate_filename` keeps only the extension, lowercased, and puts a v4
-uuid in front of it. Prefix it with a path segment you control, never one
-the user supplies:
-
-```rust
-# use toxi_storage::validation::generate_filename;
-# fn main() {
 # let user_id = 42;
+// A random uuid plus the original extension, lowercased.
+let name = generate_filename("../../etc/passwd.PNG");
+assert!(name.ends_with(".png"));
+assert!(!name.contains('/'));
+
 let key = format!("avatars/{user_id}/{}", generate_filename("photo.JPG"));
 assert!(key.starts_with("avatars/42/"));
 # }
 ```
 
-## Validating an upload
-
-`ValidationRules` caps the size and restricts extensions and MIME types;
-`FileValidator` applies them:
+## Validating uploads
 
 ```rust
 use bytes::Bytes;
@@ -293,46 +209,27 @@ let validator = FileValidator::new(
 
 let small = Bytes::from_static(b"pretend this is a png");
 assert!(validator.validate("photo.png", &small).is_ok());
-
-// Case does not matter, on the rule or on the name.
-assert!(validator.validate("photo.PNG", &small).is_ok());
-
-// Wrong extension.
+assert!(validator.validate("photo.PNG", &small).is_ok()); // case does not matter
 assert!(validator.validate("payload.exe", &small).is_err());
 
-// Too big.
 let big = Bytes::from(vec![0u8; 6 * 1024 * 1024]);
 assert!(validator.validate("photo.png", &big).is_err());
 # }
 ```
 
-Three things to know, because each one is a way to think you have checked
-something you have not.
+Good to know:
 
-**The MIME type is guessed from the name, not from the bytes.** A payload
-of anything at all called `photo.png` is `image/png` as far as this is
-concerned. The rule is worth keeping, because it stops an honest mistake
-and a careless attacker, but it is not a content check. If what you store
-will be served back or opened by something, sniff the real type with a
-crate that reads magic bytes, or re-encode the image.
+- The MIME type comes from the file name, not the contents. If you serve
+  uploads back, check the real type or re-encode images.
+- MIME rules match by prefix, so write `"image/"` with the slash.
+- Validation runs on bytes already in memory. Also limit request body size
+  in your HTTP layer.
+- A rule you do not set is not checked. With `allowed_extensions` set, a
+  file with no extension is refused.
 
-**MIME rules are prefix matches.** `"image/"` allows every image type,
-which is usually what you want. `"text"` allows `text/html`, which is
-usually not. Write the trailing slash.
+## Several disks
 
-**The size check runs on bytes you are already holding.** `validate` takes
-a `&Bytes`, so the upload is in memory before the cap is applied. The cap
-stops you storing it; it does not stop you receiving it. Limit the request
-body at the HTTP layer as well.
-
-A missing extension is the empty string, so a rule with
-`allowed_extensions` refuses a file with no extension. Rules you do not
-set are not checked at all: `ValidationRules::new()` permits everything.
-
-## Named disks
-
-`StorageManager` holds several backends by name with one default, so local
-and S3 can live side by side:
+`StorageManager` keeps backends by name, with one default:
 
 ```rust
 use std::sync::Arc;
@@ -348,54 +245,33 @@ manager.set_default("local").await;
 let disk = manager.default_disk().await.expect("registered above");
 disk.put("a.txt", bytes::Bytes::from_static(b"x")).await?;
 
-assert!(manager.disk("local").await.is_some());
 assert!(manager.disk("nowhere").await.is_none());
 # std::fs::remove_dir_all(&dir).ok();
 # Ok(())
 # }
 ```
 
-`STORAGE` is a process-wide `StorageManager`, and `StorageFacade` is a
-set of free functions over its default disk. The default disk name is
-`"local"` but **no disk is registered until you register one**, so
-`StorageFacade::put` before an `add_disk` is `StorageError::Other`, not a
-panic and not a silent write to the current directory. Register your disks
-once at startup.
+For a global, register disks on `STORAGE` at startup and call
+`StorageFacade::put`, `get`, `delete` and `exists`. Until a disk is
+registered they return an error.
 
-## What this crate does not do
+## Limits
 
-A whole file is read or written at once, in memory. There is no streaming
-API, no multipart upload, no presigned URL, no range read, no copy or
-rename, and no recursive list. It is for avatars, attachments and
-documents rather than for video.
+Files are read and written whole, in memory. There is no streaming,
+multipart upload, presigned URL, range read, copy, rename or recursive
+list. Use the AWS SDK directly for those.
 
-Those are the limits to design around, not things to work around inside
-this crate: for a presigned URL or a multipart upload, reach for the AWS
-SDK directly alongside it.
+## Your own backend
 
-## Writing a backend of your own
+Implement `Storage` and add it to a `StorageManager` like the built-in
+ones. [docs/writing-a-backend.md](docs/writing-a-backend.md) has a full
+in-memory example that also works as a test double.
 
-`Storage` is public and object safe, so a backend outside this crate drops
-straight into a `StorageManager` alongside the built-in ones.
+## Feature flags
 
-Five things to match, so a caller can swap yours in without changing
-anything around it:
-
-- **Validate the path on every method, before anything else.** Not just
-  `put`: a traversal in a `get` or a `delete` is as bad as one in a write.
-  Reject an empty path, a null byte, anything absolute, and any `..`
-  component. This crate's own check is `pub(crate)`, so copy the rules.
-- **Missing is `StorageError::NotFound`** from `get`, `delete` and
-  `metadata`, `Ok(false)` from `exists`, and an empty `Vec` from `list`.
-- **Return paths from `list` that you would accept back.** A caller will
-  feed them straight to `get`.
-- **Set `mime_type` from the path**, with
-  `mime_guess::from_path(path).first_or_octet_stream()`, unless your
-  storage records the real one.
-- **Set `url` to `None`** unless the object really is reachable at one.
-
-[docs/writing-a-backend.md](docs/writing-a-backend.md) has a complete
-working backend, useful on its own as a test double.
+| Feature | Default | Adds |
+|---------|---------|------|
+| `s3`    | no      | `S3Storage` and `S3Config` (pulls in the AWS SDK) |
 
 [Docs](https://rust-toxi.dev/docs/toxi-storage) ·
 [Repo](https://github.com/toxi-rs/toxi-storage) ·
