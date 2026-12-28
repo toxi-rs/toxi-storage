@@ -20,6 +20,7 @@ which remains the full documentation hub.
 ### Changed
 
 - **Breaking:** `s3` is no longer a default feature. Add `features = ["s3"]` to use S3.
+- The minimum supported Rust version is now 1.89. The optional `s3` feature needs Rust 1.94.1, because the AWS SDK requires it.
 
 ## 3.1.1 - 2026-09-28
 
