@@ -65,7 +65,6 @@ pub mod local;
 pub mod validation;
 
 #[cfg(feature = "s3")]
-/// S3-compatible storage backend
 pub mod s3;
 
 /// Re-export of [`LocalStorage`]
