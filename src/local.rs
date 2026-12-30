@@ -5,12 +5,13 @@
 //! lexical, so it cannot see through a symlink: keep the root free of
 //! symlinks you did not put there.
 
-use crate::{validate_storage_path, Storage, StoredFile, FileMetadata, Result, StorageError};
+use crate::{validate_storage_path, ByteReader, Storage, StoredFile, FileMetadata, Result, StorageError};
 use async_trait::async_trait;
 use bytes::Bytes;
-use std::path::PathBuf;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 use tokio::fs;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 /// Files under a root directory.
 ///
@@ -54,6 +55,28 @@ impl LocalStorage {
 
         Ok(full_path)
     }
+
+    fn stored(path: &str, full_path: &Path, size: u64) -> StoredFile {
+        StoredFile {
+            path: path.to_string(),
+            size,
+            mime_type: mime_guess::from_path(full_path)
+                .first_or_octet_stream()
+                .to_string(),
+            url: None,
+        }
+    }
+
+    async fn open_existing(&self, path: &str) -> Result<fs::File> {
+        let full_path = self.resolve_path(path)?;
+        match fs::File::open(&full_path).await {
+            Ok(file) => Ok(file),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(StorageError::NotFound(path.to_string()))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
 }
 
 #[async_trait]
@@ -66,21 +89,41 @@ impl Storage for LocalStorage {
             fs::create_dir_all(parent).await?;
         }
         
-        // Write file
         let mut file = fs::File::create(&full_path).await?;
         file.write_all(&data).await?;
-        
-        let size = data.len() as u64;
-        let mime_type = mime_guess::from_path(&full_path)
-            .first_or_octet_stream()
-            .to_string();
-        
-        Ok(StoredFile {
-            path: path.to_string(),
-            size,
-            mime_type,
-            url: None,
-        })
+        // tokio finishes the write in the background; wait for it so a
+        // read right after sees the whole file.
+        file.flush().await?;
+
+        Ok(Self::stored(path, &full_path, data.len() as u64))
+    }
+
+    async fn put_stream(&self, path: &str, mut reader: ByteReader) -> Result<StoredFile> {
+        let full_path = self.resolve_path(path)?;
+        if let Some(parent) = full_path.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+
+        let mut file = fs::File::create(&full_path).await?;
+        let size = tokio::io::copy(&mut reader, &mut file).await?;
+        file.flush().await?;
+
+        Ok(Self::stored(path, &full_path, size))
+    }
+
+    async fn get_stream(&self, path: &str) -> Result<ByteReader> {
+        Ok(Box::pin(self.open_existing(path).await?))
+    }
+
+    async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Bytes> {
+        let mut file = self.open_existing(path).await?;
+        if range.end <= range.start {
+            return Ok(Bytes::new());
+        }
+        file.seek(std::io::SeekFrom::Start(range.start)).await?;
+        let mut buffer = Vec::new();
+        file.take(range.end - range.start).read_to_end(&mut buffer).await?;
+        Ok(Bytes::from(buffer))
     }
 
     async fn get(&self, path: &str) -> Result<Bytes> {
@@ -200,5 +243,42 @@ mod tests {
             .expect("put");
         let files = storage.list("images").await.expect("list");
         assert_eq!(files, vec!["images/logo.txt".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn streams_and_ranges_on_local_disk() {
+        use tokio::io::AsyncReadExt;
+        let root = std::env::temp_dir().join(format!("toxi-storage-{}", uuid::Uuid::new_v4()));
+        let storage = LocalStorage::new(&root).expect("storage init");
+
+        // bigger than any copy buffer, so it goes through in several pieces
+        let data: Vec<u8> = (0..3_000_000u32).map(|n| (n % 251) as u8).collect();
+        let stored = storage
+            .put_stream("big/file.bin", Box::pin(std::io::Cursor::new(data.clone())))
+            .await
+            .expect("put_stream");
+        assert_eq!(stored.size, data.len() as u64);
+
+        let mut back = Vec::new();
+        let mut reader = storage.get_stream("big/file.bin").await.expect("get_stream");
+        reader.read_to_end(&mut back).await.expect("read");
+        assert!(back == data);
+
+        let part = storage.get_range("big/file.bin", 1000..1010).await.expect("range");
+        assert_eq!(&part[..], &data[1000..1010]);
+        let tail = storage.get_range("big/file.bin", 2_999_995..4_000_000).await.expect("tail");
+        assert_eq!(&tail[..], &data[2_999_995..]);
+        assert!(storage.get_range("big/file.bin", 5_000_000..5_000_010).await.expect("past").is_empty());
+
+        assert!(matches!(
+            storage.get_stream("big/missing.bin").await,
+            Err(crate::StorageError::NotFound(_))
+        ));
+        assert!(matches!(
+            storage.get_range("big/missing.bin", 0..1).await,
+            Err(crate::StorageError::NotFound(_))
+        ));
+        assert!(storage.put_stream("../x", Box::pin(std::io::Cursor::new(vec![]))).await.is_err());
+        std::fs::remove_dir_all(&root).ok();
     }
 }

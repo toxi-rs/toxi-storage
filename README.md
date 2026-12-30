@@ -58,6 +58,9 @@ assert!(!storage.exists("avatars/1.png").await?);
 | `exists`   | `bool`         | `Ok(false)`                |
 | `metadata` | `FileMetadata` | `StorageError::NotFound`   |
 | `list`     | `Vec<String>`  | an empty `Vec`             |
+| `put_stream` | `StoredFile` | creates it                 |
+| `get_stream` | `ByteReader` | `StorageError::NotFound`   |
+| `get_range`  | `Bytes`      | `StorageError::NotFound`   |
 
 `mime_type` is guessed from the file extension. `StoredFile::url` is set
 only by S3 with a `public_url` configured.
@@ -255,11 +258,67 @@ For a global, register disks on `STORAGE` at startup and call
 `StorageFacade::put`, `get`, `delete` and `exists`. Until a disk is
 registered they return an error.
 
-## Limits
+## Big files
 
-Files are read and written whole, in memory. There is no streaming,
-multipart upload, presigned URL, range read, copy, rename or recursive
-list. Use the AWS SDK directly for those.
+`put` and `get` hold the whole file in memory. For big files, stream
+instead: `put_stream` takes any `AsyncRead`, `get_stream` gives one back,
+and `get_range` reads only part of a file.
+
+```rust
+use toxi_storage::{LocalStorage, Storage};
+use tokio::io::AsyncReadExt;
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let dir = std::env::temp_dir().join(format!("toxi-doc-{}", uuid::Uuid::new_v4()));
+let storage = LocalStorage::new(&dir)?;
+
+let upload = std::io::Cursor::new(vec![7u8; 1_000_000]);
+let stored = storage.put_stream("videos/clip.bin", Box::pin(upload)).await?;
+assert_eq!(stored.size, 1_000_000);
+
+let mut reader = storage.get_stream("videos/clip.bin").await?;
+let mut first = [0u8; 4];
+reader.read_exact(&mut first).await?;
+
+// Past the end is cut short, not an error.
+let tail = storage.get_range("videos/clip.bin", 999_990..2_000_000).await?;
+assert_eq!(tail.len(), 10);
+# std::fs::remove_dir_all(&dir).ok();
+# Ok(())
+# }
+```
+
+On S3, `put_stream` uploads in parts once the stream is bigger than one
+part (8 MiB, change it with `S3Storage::with_part_size`), so only one
+part is in memory at a time. A failed upload is aborted so no parts are
+left behind.
+
+S3 can also hand out presigned URLs, so a browser uploads or downloads
+straight from the bucket without the file passing through your server:
+
+```rust,no_run
+# #[cfg(feature = "s3")]
+# mod example {
+use std::time::Duration;
+use toxi_storage::s3::{S3Config, S3Storage};
+
+pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = S3Storage::new(S3Config::new("uploads", "us-east-1")).await?;
+    let put_url = storage.presigned_put("avatars/42.png", Duration::from_secs(600)).await?;
+    let get_url = storage.presigned_get("avatars/42.png", Duration::from_secs(3600)).await?;
+    # let _ = (put_url, get_url);
+    Ok(())
+}
+# }
+# fn main() {}
+```
+
+Anyone with a presigned URL can use it until it expires, so keep the time
+short. AWS allows at most seven days.
+
+There is no copy, rename or recursive list; use the AWS SDK directly for
+those.
 
 ## Your own backend
 

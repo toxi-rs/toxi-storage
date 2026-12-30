@@ -45,18 +45,57 @@
 //! with [`validation::generate_filename`] and check uploads with
 //! [`FileValidator`].
 //!
-//! ## Limits
+//! ## Big files
 //!
-//! Files are read and written whole, in memory. There is no streaming,
-//! multipart upload, presigned URL, range read, copy, rename or recursive
-//! list.
+//! [`put`](Storage::put) and [`get`](Storage::get) hold the whole file in
+//! memory. For big files use [`put_stream`](Storage::put_stream) and
+//! [`get_stream`](Storage::get_stream), which move it a piece at a time,
+//! and [`get_range`](Storage::get_range) to read part of one. On S3 a big
+//! `put_stream` becomes a multipart upload, and `S3Storage` can hand out
+//! presigned URLs so a browser uploads or downloads without going through
+//! your server.
+//!
+//! ```rust
+//! use toxi_storage::{LocalStorage, Storage};
+//! use tokio::io::AsyncReadExt;
+//!
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let dir = std::env::temp_dir().join(format!("toxi-doc-{}", uuid::Uuid::new_v4()));
+//! let storage = LocalStorage::new(&dir)?;
+//!
+//! // Any AsyncRead works: a file, a request body, a socket.
+//! let upload = std::io::Cursor::new(b"hello, world".to_vec());
+//! storage.put_stream("notes/a.txt", Box::pin(upload)).await?;
+//!
+//! let mut reader = storage.get_stream("notes/a.txt").await?;
+//! let mut text = String::new();
+//! reader.read_to_string(&mut text).await?;
+//! assert_eq!(text, "hello, world");
+//!
+//! assert_eq!(&storage.get_range("notes/a.txt", 7..12).await?[..], b"world");
+//! # std::fs::remove_dir_all(&dir).ok();
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! There is no copy, rename or recursive list.
 //!
 //! See the [README](https://github.com/toxi-rs/toxi-storage/blob/main/README.md)
 //! for more examples.
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use std::ops::Range;
 use std::path::{Component, Path};
+use std::pin::Pin;
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+/// A file read a piece at a time, from [`Storage::get_stream`], or given
+/// to [`Storage::put_stream`].
+///
+/// Box any [`AsyncRead`] with `Box::pin(reader)`.
+pub type ByteReader = Pin<Box<dyn AsyncRead + Send>>;
 
 /// Local filesystem storage backend.
 pub mod local;
@@ -262,6 +301,47 @@ pub trait Storage: Send + Sync {
     /// many pages the service splits it into.
     /// An empty `Vec` rather than an error when there is nothing there.
     async fn list(&self, prefix: &str) -> Result<Vec<String>>;
+
+    /// Write a file from a reader, without holding it all in memory.
+    ///
+    /// Local disk copies it straight into the file. S3 sends it in parts
+    /// once it is bigger than one part (see `S3Config::with_part_size`).
+    /// The default reads the whole stream and calls [`put`](Self::put),
+    /// so a backend of your own works unchanged.
+    async fn put_stream(&self, path: &str, mut reader: ByteReader) -> Result<StoredFile> {
+        validate_storage_path(path)?;
+        let mut buffer = Vec::new();
+        reader.read_to_end(&mut buffer).await?;
+        self.put(path, Bytes::from(buffer)).await
+    }
+
+    /// Read a file as a stream instead of all at once.
+    ///
+    /// [`StorageError::NotFound`] if it is not there. The default calls
+    /// [`get`](Self::get) and reads from the bytes.
+    async fn get_stream(&self, path: &str) -> Result<ByteReader> {
+        let data = self.get(path).await?;
+        Ok(Box::pin(std::io::Cursor::new(data)))
+    }
+
+    /// Read the bytes in `range` only, such as `0..1024` for the first
+    /// kilobyte.
+    ///
+    /// A range running past the end stops at the end, and one starting
+    /// at or past it is empty. [`StorageError::NotFound`] if the file is
+    /// not there. The default reads the whole file and slices it.
+    async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Bytes> {
+        let data = self.get(path).await?;
+        Ok(slice_range(&data, range))
+    }
+}
+
+/// The part of `data` inside `range`, clamped to its length.
+pub(crate) fn slice_range(data: &Bytes, range: Range<u64>) -> Bytes {
+    let len = data.len() as u64;
+    let start = range.start.min(len) as usize;
+    let end = range.end.clamp(range.start.min(len), len) as usize;
+    data.slice(start..end)
 }
 
 /// What [`Storage::put`] reports about the file it just wrote.
@@ -360,7 +440,19 @@ pub(crate) fn validate_storage_path(path: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_storage_path;
+    use super::{slice_range, validate_storage_path};
+    use bytes::Bytes;
+
+    #[test]
+    fn slice_range_clamps_to_the_data() {
+        let data = Bytes::from_static(b"0123456789");
+        assert_eq!(&slice_range(&data, 2..5)[..], b"234");
+        assert_eq!(&slice_range(&data, 8..100)[..], b"89");
+        assert!(slice_range(&data, 10..20).is_empty());
+        assert!(slice_range(&data, 50..60).is_empty());
+        let (start, end) = (5, 2);
+        assert!(slice_range(&data, start..end).is_empty());
+    }
 
     #[test]
     fn validate_storage_path_rejects_parent_dir() {

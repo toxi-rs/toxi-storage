@@ -4,6 +4,19 @@ Per-crate history extracted from the monolith changelog
 ([toxi-rs/toxi-storage](https://github.com/toxi-rs/toxi-storage/blob/main/CHANGELOG.md)),
 which remains the full documentation hub.
 
+## Unreleased
+
+### Added
+
+- `Storage::put_stream`, `get_stream` and `get_range`, to move big files a piece at a time and read part of a file. Your own backends get working defaults built on `put` and `get`.
+- `LocalStorage` streams straight to and from disk and seeks for ranges.
+- `S3Storage` uploads a big stream as a multipart upload, one part in memory at a time (`with_part_size`, 8 MiB by default), and aborts it if a part fails. Ranges use a `Range` request.
+- `S3Storage::presigned_get` and `presigned_put`, for URLs a browser can download from or upload to directly.
+
+### Fixed
+
+- `LocalStorage::put` waits for the write to finish before returning, so a read right after always sees the whole file.
+
 ## 4.0.0 - 2026-12-18
 
 ### Added

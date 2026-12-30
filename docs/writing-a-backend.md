@@ -152,3 +152,11 @@ code changes:
 - Set `mime_type` with `mime_guess::from_path(path).first_or_octet_stream()`
   unless you store the real type.
 - Set `url` to `None` unless the file is really reachable at a URL.
+
+## Streams and ranges
+
+`put_stream`, `get_stream` and `get_range` have default versions built on
+`put` and `get`, so the backend above already has them. They hold the
+whole file in memory. If your store can stream or read part of an object,
+override them to avoid that, and keep the same rules: a missing file is
+`NotFound`, and a range past the end is cut short or empty.
