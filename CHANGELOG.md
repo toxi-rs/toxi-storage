@@ -19,6 +19,8 @@ which remains the full documentation hub.
 
 ## 4.0.0 - 2026-12-18
 
+Local disk by default and S3 behind `s3`, with your own S3 client if you already have one.
+
 ### Added
 
 - `Default` for `StorageManager`.
