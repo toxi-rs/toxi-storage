@@ -12,6 +12,8 @@ which remains the full documentation hub.
 - `LocalStorage` streams straight to and from disk and seeks for ranges.
 - `S3Storage` uploads a big stream as a multipart upload, one part in memory at a time (`with_part_size`, 8 MiB by default), and aborts it if a part fails. Ranges use a `Range` request.
 - `S3Storage::presigned_get` and `presigned_put`, for URLs a browser can download from or upload to directly.
+- `Storage::copy`, `rename` and `list_recursive`. Local disk copies and renames files and walks the tree; S3 copies on the service, renames by copy and delete, and lists by directory prefix. Your own backends get defaults built on the required methods.
+- `MemoryStorage`, a backend that keeps files in memory.
 
 ### Fixed
 

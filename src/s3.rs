@@ -52,6 +52,7 @@
 //! ```
 
 mod multipart;
+mod tree;
 
 use crate::{validate_storage_path, ByteReader, Storage, StoredFile, FileMetadata, Result, StorageError};
 use async_trait::async_trait;
@@ -373,6 +374,23 @@ impl Storage for S3Storage {
         if !prefix.is_empty() {
             validate_storage_path(prefix)?;
         }
+        self.list_keys(prefix).await
+    }
+
+    /// A server-side `CopyObject`. One request copies up to 5 GB.
+    async fn copy(&self, from: &str, to: &str) -> Result<StoredFile> {
+        tree::copy(self, from, to).await
+    }
+
+    /// Every key under `prefix/`, all pages.
+    async fn list_recursive(&self, prefix: &str) -> Result<Vec<String>> {
+        tree::list_recursive(self, prefix).await
+    }
+}
+
+impl S3Storage {
+    /// Every key that starts with `prefix`, following continuation tokens.
+    async fn list_keys(&self, prefix: &str) -> Result<Vec<String>> {
         let mut files = Vec::new();
         let mut token = None;
 

@@ -160,3 +160,12 @@ code changes:
 whole file in memory. If your store can stream or read part of an object,
 override them to avoid that, and keep the same rules: a missing file is
 `NotFound`, and a range past the end is cut short or empty.
+
+## Copy, rename and recursive listing
+
+`copy`, `rename` and `list_recursive` have defaults too. `copy` reads with
+`get` and writes with `put`, `rename` copies then deletes the source, and
+`list_recursive` walks with `list`, taking an entry that `exists` says no
+to as a directory. If your `list` returns every key under a prefix, as S3
+does, that works as it is. If your store can copy or rename on its own,
+override them, keeping a missing source as `NotFound`.

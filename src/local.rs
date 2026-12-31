@@ -217,6 +217,66 @@ impl Storage for LocalStorage {
         
         Ok(entries)
     }
+
+    /// Copies the file on disk, creating the target's directories.
+    async fn copy(&self, from: &str, to: &str) -> Result<StoredFile> {
+        let source = self.resolve_path(from)?;
+        let target = self.resolve_path(to)?;
+        if !fs::metadata(&source).await.map(|m| m.is_file()).unwrap_or(false) {
+            return Err(StorageError::NotFound(from.to_string()));
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        let size = fs::copy(&source, &target).await?;
+        Ok(Self::stored(to, &target, size))
+    }
+
+    /// Renames the file on disk, creating the target's directories.
+    async fn rename(&self, from: &str, to: &str) -> Result<StoredFile> {
+        let source = self.resolve_path(from)?;
+        let target = self.resolve_path(to)?;
+        let size = match fs::metadata(&source).await {
+            Ok(m) if m.is_file() => m.len(),
+            _ => return Err(StorageError::NotFound(from.to_string())),
+        };
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        fs::rename(&source, &target).await?;
+        Ok(Self::stored(to, &target, size))
+    }
+
+    /// Walks the directory tree. Files only, root-relative, sorted.
+    async fn list_recursive(&self, prefix: &str) -> Result<Vec<String>> {
+        let start = if prefix.is_empty() {
+            self.root.clone()
+        } else {
+            self.resolve_path(prefix)?
+        };
+        let mut files = Vec::new();
+        let mut pending = vec![start];
+        while let Some(dir) = pending.pop() {
+            let mut read_dir = match fs::read_dir(&dir).await {
+                Ok(read_dir) => read_dir,
+                // missing, or a file rather than a directory
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            while let Some(entry) = read_dir.next_entry().await? {
+                let kind = entry.file_type().await?;
+                if kind.is_dir() {
+                    pending.push(entry.path());
+                } else if kind.is_file() {
+                    if let Some(name) = entry.path().strip_prefix(&self.root).ok().and_then(|p| p.to_str()) {
+                        files.push(name.replace('\\', "/"));
+                    }
+                }
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
 }
 
 #[cfg(test)]

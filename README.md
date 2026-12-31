@@ -61,11 +61,44 @@ assert!(!storage.exists("avatars/1.png").await?);
 | `put_stream` | `StoredFile` | creates it                 |
 | `get_stream` | `ByteReader` | `StorageError::NotFound`   |
 | `get_range`  | `Bytes`      | `StorageError::NotFound`   |
+| `copy`       | `StoredFile` | `StorageError::NotFound`   |
+| `rename`     | `StoredFile` | `StorageError::NotFound`   |
+| `list_recursive` | `Vec<String>` | an empty `Vec`        |
 
 `mime_type` is guessed from the file extension. `StoredFile::url` is set
 only by S3 with a `public_url` configured.
 
 `Storage` is object safe, so you can hold any backend as `Arc<dyn Storage>`.
+
+## Copy, rename and listing a tree
+
+```rust
+use bytes::Bytes;
+use toxi_storage::{MemoryStorage, Storage};
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let storage = MemoryStorage::new();
+storage.put("uploads/tmp/1.png", Bytes::from_static(b"x")).await?;
+
+// copy keeps the source, rename moves it; both replace the target
+storage.copy("uploads/tmp/1.png", "avatars/1.png").await?;
+storage.rename("uploads/tmp/1.png", "archive/2026/1.png").await?;
+
+// every file under a directory, at any depth, sorted
+assert_eq!(storage.list_recursive("archive").await?, vec!["archive/2026/1.png"]);
+# Ok(())
+# }
+```
+
+`list_recursive("docs")` covers `docs/a.txt` and `docs/x/b.txt` but not
+`docsx/c.txt`. It returns files only. On S3, `copy` runs on the service
+(one request copies up to 5 GB) and `rename` is a copy then a delete.
+
+## In memory
+
+`MemoryStorage` keeps files in memory, handy in tests. It behaves like
+local disk: `list` reads one level, with subdirectories as entries.
 
 ## Local disk
 
@@ -148,6 +181,8 @@ Things that differ from local disk:
 - `list` loads all matching keys into memory. Keep prefixes narrow on big
   buckets.
 - `metadata().created_at` is the object's last modified time.
+- `list_recursive` asks for the directory prefix (`docs/`), so it does
+  match by directory.
 
 ## Safe paths
 
@@ -316,9 +351,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 Anyone with a presigned URL can use it until it expires, so keep the time
 short. AWS allows at most seven days.
-
-There is no copy, rename or recursive list; use the AWS SDK directly for
-those.
 
 ## Your own backend
 
